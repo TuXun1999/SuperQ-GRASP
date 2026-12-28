@@ -1,0 +1,9 @@
+.*
+data
+venv
+**/__pycache__
+instant-ngp
+contact_graspnet_pytorch
+LoFTR
+GroundingDINO
+grasp_pose_prediction/Marching_Primitives/sq_data

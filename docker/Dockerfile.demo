@@ -1,0 +1,61 @@
+# Headless replication image for SuperQ-GRASP (offline grasp evaluation, Table I of the paper).
+#
+# Build (from the repository root; needs BuildKit, which reads docker/Dockerfile.demo.dockerignore):
+#   docker build -f docker/Dockerfile.demo -t osrr/tuxun1999__superq-grasp:demo .
+# Run one object (default chair2_real, downloaded from the authors' public folder, 32 MB):
+#   mkdir -p out && docker run --init --rm --gpus all --user "$(id -u):$(id -g)" \
+#     -v "$PWD/out:/work" osrr/tuxun1999__superq-grasp:demo
+# All objects of the released data set (about 600 MB):
+#   ... -e OBJECTS=all osrr/tuxun1999__superq-grasp:demo
+# Not included: the Spot robot part, GroundingDINO, LoFTR weights, the instant-ngp GUI.
+
+FROM nvidia/cuda:12.1.0-devel-ubuntu20.04 AS ngp
+ARG NGP_COMMIT=5595c47639ab495bad66f4d661ea2720d30befa6
+# 61 = Pascal; newer GPUs use the embedded PTX. Override for a native build.
+ARG NGP_CUDA_ARCHS=61
+ARG JOBS=2
+RUN apt-get update && apt-get install -y --no-install-recommends git python3-dev python3-pip libgomp1 \
+    && rm -rf /var/lib/apt/lists/* \
+    && pip3 install --no-cache-dir cmake==3.28.4
+RUN git clone --filter=blob:none https://github.com/NVlabs/instant-ngp /src/instant-ngp \
+    && cd /src/instant-ngp && git checkout "$NGP_COMMIT" \
+    && for m in pybind11 glfw args tinylogger tiny-cuda-nn zstr zlib; do \
+         git submodule update --init --recursive "dependencies/$m" || exit 1; done
+RUN cd /src/instant-ngp && cmake . -B build -DCMAKE_BUILD_TYPE=Release \
+      -DNGP_BUILD_WITH_GUI=OFF -DNGP_BUILD_WITH_OPTIX=OFF -DNGP_BUILD_WITH_VULKAN=OFF \
+      -DNGP_BUILD_EXECUTABLE=OFF -DTCNN_CUDA_ARCHITECTURES="$NGP_CUDA_ARCHS" \
+    && cmake --build build -j "$JOBS" --target pyngp \
+    && mkdir /out && find build -maxdepth 2 -name 'pyngp*.so' -exec cp {} /out/ \; \
+    && cp -L /usr/local/cuda/lib64/libcudart.so.12 /out/ && ls -l /out
+
+FROM ubuntu:20.04
+ENV DEBIAN_FRONTEND=noninteractive PYTHONUNBUFFERED=1 MPLBACKEND=Agg PIP_NO_CACHE_DIR=1
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      ca-certificates git python3-dev python3-pip build-essential libgl1 libegl1 libglu1-mesa libgomp1 \
+      libglib2.0-0 libsm6 libx11-6 libxext6 libxrender1 libusb-1.0-0 xvfb xauth \
+    && rm -rf /var/lib/apt/lists/*
+RUN pip3 install pip==24.0 setuptools==69.5.1 wheel==0.43.0
+RUN pip3 install torch==2.4.1 torchvision==0.19.1 --index-url https://download.pytorch.org/whl/cu121
+RUN pip3 install numpy==1.24.4 scipy==1.10.0 scikit-image==0.21.0 scikit-learn==1.3.2 open3d==0.18.0 \
+      trimesh==4.4.9 mesh2sdf==1.1.0 opencv-python-headless==4.10.0.84 matplotlib==3.7.5 pyrender==0.1.45 \
+      plotly==5.24.1 tqdm PyYAML rtree einops==0.8.0 kornia==0.7.3 yacs==0.1.8 loguru==0.7.2 gdown==5.2.0
+WORKDIR /opt/SuperQ-GRASP
+# Third-party code that upstream clones without a pin (Contact-GraspNet weights are inside its repository)
+RUN git clone https://github.com/elchun/contact_graspnet_pytorch.git \
+    && git -C contact_graspnet_pytorch checkout 2d71da4e50a04aa353352d1cae99f20f7022145b \
+    && sed -i 's/^import mesh_utils$/import contact_graspnet_pytorch.mesh_utils as mesh_utils/' \
+         contact_graspnet_pytorch/contact_graspnet_pytorch/visualization_utils_o3d.py \
+    && pip3 install --no-build-isolation -e contact_graspnet_pytorch \
+    && rm -rf contact_graspnet_pytorch/.git \
+    && git clone https://github.com/zju3dv/LoFTR.git && git -C LoFTR checkout df7ca80f917334b94cfbe32cc2901e09a80e70a8 \
+    && rm -rf LoFTR/.git
+COPY --from=ngp /out/ instant-ngp/build/
+RUN mv instant-ngp/build/libcudart.so.12 /usr/local/lib/ && ldconfig
+COPY . .
+# Results live in /work: ./data and the superquadric store are links into it
+RUN useradd -m demo && mkdir -p /work contact_graspnet_results \
+    && ln -s /work/data data && ln -s /work/sq_data grasp_pose_prediction/Marching_Primitives/sq_data \
+    && chown -R demo /work contact_graspnet_results && chmod 777 /work contact_graspnet_results
+ENV HOME=/tmp WORK=/work
+USER demo
+CMD ["bash", "docker/run_demo.sh"]
